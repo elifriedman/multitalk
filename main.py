@@ -4,14 +4,18 @@ import json
 import os
 import pathlib
 import logging
+import io
+import replicate
+import soundfile as sf
 from typing import AsyncGenerator, Literal
 
 import gradio as gr
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastrtc import (
+    AdditionalOutputs,
     AsyncStreamHandler,
     Stream,
     get_cloudflare_turn_credentials_async,
@@ -35,6 +39,88 @@ def decode_audio(data: str) -> np.ndarray:
     return np.frombuffer(base64.b64decode(data), dtype=np.int16)
 
 
+class Diarizer:
+    def __init__(self, sample_rate=16000, buffer_duration=4.0):
+        self.sample_rate = sample_rate
+        self.buffer_size = int(sample_rate * buffer_duration)
+        self.buffer = np.array([], dtype=np.int16)
+        
+    async def process(self, audio: np.ndarray) -> list[dict]:
+        # Ensure we have a flat 1D array
+        if audio.ndim > 1:
+            audio = audio.squeeze()
+            
+        # Convert float32 to int16 if needed
+        if audio.dtype == np.float32:
+            audio = (audio * 32767).astype(np.int16)
+            
+        # Append audio to buffer
+        self.buffer = np.concatenate((self.buffer, audio))
+        
+        results = []
+        # If buffer is full, process
+        if len(self.buffer) >= self.buffer_size:
+            # Take the chunk
+            chunk = self.buffer[:self.buffer_size]
+            self.buffer = self.buffer[self.buffer_size:] # Keep overflow
+            
+            try:
+                # Run Replicate in a separate thread to avoid blocking the event loop
+                results = await asyncio.to_thread(self._run_replicate, chunk)
+            except Exception as e:
+                logger.error(f"Replicate error: {e}")
+                
+        return results
+
+    def _run_replicate(self, audio_data: np.ndarray) -> list[dict]:
+        logger.info(f"Sending {len(audio_data)} samples to Replicate")
+        
+        # Write to memory buffer
+        buffer = io.BytesIO()
+        sf.write(buffer, audio_data, self.sample_rate, format="WAV")
+        buffer.seek(0)
+        
+        try:
+            output = replicate.run(
+                "victor-upmeet/whisperx:84d2ad2d6194fe98a17d2b60bef1c7f910c46b2f6fd38996ca457afd9c8abfcb",
+                input={
+                    "debug": False,
+                    "vad_onset": 0.5,
+                    "audio_file": buffer,
+                    "batch_size": 64,
+                    "vad_offset": 0.363,
+                    "diarization": True,
+                    "huggingface_access_token": os.environ.get("HUGGINGFACE_TOKEN"),
+                    "temperature": 0,
+                    "align_output": True
+                }
+            )
+            
+            # format output
+            # output is a dict with 'segments' list
+            if not output or "segments" not in output:
+                return []
+                
+            formatted_results = []
+            segments = output["segments"]
+            
+            # TODO: gap detection for silence could be done here if needed
+            # For now, just return speaker segments.
+            
+            for seg in segments:
+                formatted_results.append({
+                    "role": seg.get("speaker", "unknown"),
+                    "content": seg.get("text", "").strip(),
+                    "start": seg.get("start"),
+                    "end": seg.get("end")
+                })
+                
+            return formatted_results
+            
+        except Exception as e:
+            logger.error(f"Replicate API call failed: {e}")
+            raise e
+
 class DiarizeHandler(AsyncStreamHandler):
     """Handler for the Gemini API"""
 
@@ -51,6 +137,7 @@ class DiarizeHandler(AsyncStreamHandler):
         self.input_queue: asyncio.Queue = asyncio.Queue()
         self.output_queue: asyncio.Queue = asyncio.Queue()
         self.quit: asyncio.Event = asyncio.Event()
+        self.diarizer = Diarizer(sample_rate=16000, buffer_duration=10.0)
 
     def copy(self) -> "DiarizeHandler":
         return DiarizeHandler(
@@ -60,20 +147,27 @@ class DiarizeHandler(AsyncStreamHandler):
 
     async def start_up(self):
         logger.info("DiarizeHandler: start_up called")
-        async for audio in self.diarize_stream():
-            logger.debug(f"DiarizeHandler: processing audio chunk of size {len(audio)}")
-            try:
-                array = decode_audio(audio)
-                self.output_queue.put_nowait((self.output_sample_rate, array))
-            except Exception as e:
-                logger.error(f"DiarizeHandler error decoding/queueing: {e}")
+        async for results in self.diarize_stream():
+            if results:
+                logger.debug(f"DiarizeHandler: got {len(results)} segments")
+                # for result in results:
+                try:
+                    self.output_queue.put_nowait(AdditionalOutputs(results))
+                except Exception as e:
+                    logger.error(f"DiarizeHandler error queueing: {e}")
 
-    async def diarize_stream(self) -> AsyncGenerator[bytes, None]:
+    async def diarize_stream(self) -> AsyncGenerator[list[dict], None]:
         logger.info("DiarizeHandler: diarize_stream generator started")
         while not self.quit.is_set():
             try:
                 audio = await asyncio.wait_for(self.input_queue.get(), 0.1)
-                yield audio
+                array = decode_audio(audio)
+                
+                # yield results from diarizer
+                results = await self.diarizer.process(array)
+                if results:
+                    yield results
+                    
             except (asyncio.TimeoutError, TimeoutError):
                 pass
             except Exception as e:
@@ -93,14 +187,22 @@ class DiarizeHandler(AsyncStreamHandler):
         self.quit.set()
 
 
+def update_chatbot(chatbot: list[dict], response: dict):
+    chatbot.append(response)
+    return chatbot
+
+chatbot = gr.Chatbot(type="messages", allow_tags=True)
+
 stream = Stream(
     modality="audio",
     mode="send-receive",
     handler=DiarizeHandler(),
+    additional_inputs=[chatbot],
+    additional_outputs=[chatbot],
+    additional_outputs_handler=update_chatbot,
     rtc_configuration=get_cloudflare_turn_credentials_async if get_space() else None,
     concurrency_limit=5 if get_space() else None,
     time_limit=90 if get_space() else None,
-    additional_inputs=[],
 )
 
 
@@ -118,6 +220,16 @@ async def _(body: InputData):
     stream.set_input(body.webrtc_id)
     return {"status": "ok"}
 
+@app.get("/outputs")
+def _(webrtc_id: str):
+    async def output_stream():
+        import json
+
+        async for output in stream.output_stream(webrtc_id):
+            s = json.dumps(output.args[0])
+            yield f"event: output\ndata: {s}\n\n"
+
+    return StreamingResponse(output_stream(), media_type="text/event-stream")
 
 @app.get("/")
 async def index():

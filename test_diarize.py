@@ -6,6 +6,29 @@ import uuid
 from aiortc import RTCPeerConnection, RTCSessionDescription
 from aiortc.contrib.media import MediaPlayer, MediaRecorder
 
+async def listen_to_outputs(webrtc_id: str):
+    url = f"http://localhost:7860/outputs?webrtc_id={webrtc_id}"
+    print(f"  Listening for outputs at {url}...")
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url) as response:
+                while True:
+                    line = await response.content.readline()
+                    if not line:
+                        break
+                    line = line.decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        data_str = line[5:].strip()
+                        try:
+                            # It seems the server wraps it twice often in these hacks, but let's just print basic
+                            print(f"  [Output Stream] {data_str}")
+                        except Exception as e:
+                            print(f"  [Output Stream] Error parsing: {e}")
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        print(f"  Error listening to outputs: {e}")
+
 async def run_single_test(file_path: pathlib.Path, output_path: pathlib.Path, signaling_url: str):
     pc = RTCPeerConnection()
     player = MediaPlayer(str(file_path))
@@ -29,11 +52,15 @@ async def run_single_test(file_path: pathlib.Path, output_path: pathlib.Path, si
     await pc.setLocalDescription(offer)
 
     # Send offer
+    webrtc_id = str(uuid.uuid4())
     payload = {
         "sdp": pc.localDescription.sdp,
         "type": pc.localDescription.type,
-        "webrtc_id": str(uuid.uuid4())
+        "webrtc_id": webrtc_id
     }
+
+    # Start listening to outputs
+    output_task = asyncio.create_task(listen_to_outputs(webrtc_id))
 
     # on ice candidate
     @pc.on("icecandidate")
@@ -60,6 +87,7 @@ async def run_single_test(file_path: pathlib.Path, output_path: pathlib.Path, si
             if resp.status != 200:
                 text = await resp.text()
                 print(f"  Error signaling: {resp.status} {text}")
+                output_task.cancel()
                 await pc.close()
                 return
             answer = await resp.json()
@@ -82,6 +110,11 @@ async def run_single_test(file_path: pathlib.Path, output_path: pathlib.Path, si
     print("  Stopping...")
     await recorder.stop()
     await pc.close()
+    output_task.cancel()
+    try:
+        await output_task
+    except asyncio.CancelledError:
+        pass
     
     if output_path.exists():
         print(f"  Saved to {output_path} (Size: {output_path.stat().st_size} bytes)")
