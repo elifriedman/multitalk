@@ -1,0 +1,13 @@
+[project]
+name = "multitalk"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiohttp>=3.13.3",
+    "dotenv>=0.9.9",
+    "fastrtc[tts,vad]>=0.0.34",
+    "gradio-client>=1.14.0",
+    "replicate>=1.0.7",
+]
