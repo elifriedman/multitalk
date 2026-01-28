@@ -1,151 +1,99 @@
 import asyncio
-import logging
+import hashlib
+import json
+import os
 import pathlib
-import aiohttp
-import uuid
-from aiortc import RTCPeerConnection, RTCSessionDescription
-from aiortc.contrib.media import MediaPlayer, MediaRecorder
+import pickle
+from unittest.mock import MagicMock
 
-async def listen_to_outputs(webrtc_id: str):
-    url = f"http://localhost:7860/outputs?webrtc_id={webrtc_id}"
-    print(f"  Listening for outputs at {url}...")
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as response:
-                while True:
-                    line = await response.content.readline()
-                    if not line:
-                        break
-                    line = line.decode("utf-8").strip()
-                    if line.startswith("data:"):
-                        data_str = line[5:].strip()
-                        try:
-                            # It seems the server wraps it twice often in these hacks, but let's just print basic
-                            print(f"  [Output Stream] {data_str}")
-                        except Exception as e:
-                            print(f"  [Output Stream] Error parsing: {e}")
-    except asyncio.CancelledError:
-        pass
-    except Exception as e:
-        print(f"  Error listening to outputs: {e}")
+import librosa
+import numpy as np
+from main import Diarizer
 
-async def run_single_test(file_path: pathlib.Path, output_path: pathlib.Path, signaling_url: str):
-    pc = RTCPeerConnection()
-    player = MediaPlayer(str(file_path))
-    recorder = MediaRecorder(str(output_path))
+# Path for caching Replicate responses
+CACHE_DIR = pathlib.Path(".cache/replicate")
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-    @pc.on("track")
-    def on_track(track):
-        print(f"  Track received: {track.kind}")
-        recorder.addTrack(track)
+class CachedDiarizer(Diarizer):
+    def _run_replicate(self, audio_data: np.ndarray) -> list[dict]:
+        # Create a hash of the audio data to use as a cache key
+        audio_hash = hashlib.sha256(audio_data.tobytes()).hexdigest()
+        cache_file = CACHE_DIR / f"{audio_hash}.pkl"
 
-    # Add audio track from file
-    if player.audio:
-        pc.addTrack(player.audio)
-    else:
-        print(f"  No audio found in {file_path.name}")
-        return
+        if cache_file.exists():
+            print(f"  [Cache] Loading response for hash {audio_hash[:8]}...")
+            with open(cache_file, "rb") as f:
+                return pickle.load(f)
 
-    # Create offer
-    pc.createDataChannel("text")
-    offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
+        duration = len(audio_data) / 16000
+        print(f"  [Replicate] Calling API for hash {audio_hash[:8]} ({duration:.2f}s)")
+        # Call the real _run_replicate from the parent class
+        results = super()._run_replicate(audio_data)
 
-    # Send offer
-    webrtc_id = str(uuid.uuid4())
-    payload = {
-        "sdp": pc.localDescription.sdp,
-        "type": pc.localDescription.type,
-        "webrtc_id": webrtc_id
-    }
-
-    # Start listening to outputs
-    output_task = asyncio.create_task(listen_to_outputs(webrtc_id))
-
-    # on ice candidate
-    @pc.on("icecandidate")
-    async def on_ice_candidate(candidate):
-        if candidate:
-            ice_payload = {
-                "candidate": candidate,
-                "webrtc_id": payload["webrtc_id"],
-                "type": "ice-candidate"
-            }
-            print(f"  Sending ice candidate to {signaling_url}...")
-            async with aiohttp.ClientSession() as session:
-                async with session.post(signaling_url, json=ice_payload) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        print(f"  Error signaling: {resp.status} {text}")
-                        await pc.close()
-                        return
-
-
-    print(f"  Sending offer to {signaling_url}...")
-    async with aiohttp.ClientSession() as session:
-        async with session.post(signaling_url, json=payload) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                print(f"  Error signaling: {resp.status} {text}")
-                output_task.cancel()
-                await pc.close()
-                return
-            answer = await resp.json()
-
-    await pc.setRemoteDescription(RTCSessionDescription(
-        sdp=answer["sdp"],
-        type=answer["type"]
-    ))
-
-    print("  Connection established. Recording...")
-    await recorder.start()
-
-    # instead of sleeping, wait for file to finish playing or for 45 seconds, whichver comes first
-    timeout = 45
-    sleep_time = 1
-    while player and timeout > 0:
-        await asyncio.sleep(sleep_time)
-        timeout -= sleep_time
-
-    print("  Stopping...")
-    await recorder.stop()
-    await pc.close()
-    output_task.cancel()
-    try:
-        await output_task
-    except asyncio.CancelledError:
-        pass
-    
-    if output_path.exists():
-        print(f"  Saved to {output_path} (Size: {output_path.stat().st_size} bytes)")
-    else:
-        print(f"  Error: Output file {output_path} was not created.")
-
-async def test_diarize():
-    data_dir = pathlib.Path("data")
-    if not data_dir.exists():
-        print("Data dir not found")
-        return
-
-    files = list(data_dir.glob("*.mp3"))
-    signaling_url = "http://localhost:7860/webrtc/offer"
-    
-    # Filter files
-    files_to_process = [f for f in files if "_returned" not in f.name and "temp" not in f.name]
-    
-    print(f"Found {len(files_to_process)} MP3 files to test.")
-
-    for file_path in files_to_process:
-        print(f"\nProcessing {file_path.name}...")
-        output_name = file_path.stem + "_returned.wav"
-        output_path = data_dir / output_name
+        # Save the result to cache
+        with open(cache_file, "wb") as f:
+            pickle.dump(results, f)
         
-        try:
-            await run_single_test(file_path, output_path, signaling_url)
-        except Exception as e:
-            print(f"Error processing {file_path.name}: {e}")
+        return results
+
+async def test_diarizer_with_file(file_path: str, buffer_duration: float = 4.0, sample_duration: float = 3.0):
+    print(f"Testing Diarizer with file: {file_path}")
+    
+    # Load audio
+    audio, sr = librosa.load(file_path, sr=16000)
+    # Convert to int16 as expected by Diarizer
+    audio_int16 = (audio * 32767).astype(np.int16)
+    
+    # Initialize Diarizer
+    diarizer = CachedDiarizer(sample_rate=16000, buffer_duration=buffer_duration, sample_duration=sample_duration)
+    
+    # Split audio into small chunks (e.g., 1 second) to simulate streaming
+    chunk_size_sec = 1.0
+    samples_per_chunk = int(sr * chunk_size_sec)
+    
+    all_results = []
+    
+    for i in range(0, len(audio_int16), samples_per_chunk):
+        chunk = audio_int16[i:i + samples_per_chunk]
+        # Skip if chunk is too small? No, Diarizer handles it.
+        
+        print(f"Processing chunk {i//samples_per_chunk + 1}/{(len(audio_int16)-1)//samples_per_chunk + 1}...")
+        results = await diarizer.process(chunk)
+        
+        if results:
+            print(f"  Received {len(results)} segments.")
+            for res in results:
+                print(f"    [{res['role']}] ({res['start']:.2f}s - {res['end']:.2f}s): {res['content']}")
+            all_results.extend(results)
+            
+    print("\nFinal Results Summary:")
+    s = ""
+    for res in all_results:
+        s += f"[{res['role']}] {res['content']}\n"
+    print(s)
+
+    for k, v in diarizer.speaker_registry.items():
+        duration = len(v) / 16000
+        print(f"Speaker {k}: {duration:.2f}s")
+
+    with open(f"data/test_01_pred_{buffer_duration:.0f}s_{sample_duration:.0f}s.txt", "w") as f:
+        f.write(s)
 
 if __name__ == "__main__":
-    # Suppress excessive logging from aiortc/aiohttp
-    logging.basicConfig(level=logging.WARNING) 
-    asyncio.run(test_diarize())
+    # Test with the first available mp3 in data/
+    data_dir = pathlib.Path("data")
+    test_files = list(data_dir.glob("*.mp3"))
+    
+    if not test_files:
+        print("No test files found in data/")
+    else:
+        # Just use test_01.mp3 if it exists
+        test_file = data_dir / "test_01.mp3"
+        if not test_file.exists():
+            test_file = test_files[0]
+            
+        asyncio.run(test_diarizer_with_file(
+            str(test_file),
+            buffer_duration=10.0,
+            sample_duration=5.0
+            ))
