@@ -10,4 +10,5 @@ dependencies = [
     "fastrtc[tts,vad]>=0.0.34",
     "gradio-client>=1.14.0",
     "replicate>=1.0.7",
+    "speechmatics-rt>=0.5.3",
 ]
