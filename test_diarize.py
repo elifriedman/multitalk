@@ -8,13 +8,13 @@ from unittest.mock import MagicMock
 
 import librosa
 import numpy as np
-from main import Diarizer
+from main import WhisperDiarizer
 
 # Path for caching Replicate responses
 CACHE_DIR = pathlib.Path(".cache/replicate")
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-class CachedDiarizer(Diarizer):
+class CachedDiarizer(WhisperDiarizer):
     def _run_replicate(self, audio_data: np.ndarray) -> list[dict]:
         # Create a hash of the audio data to use as a cache key
         audio_hash = hashlib.sha256(audio_data.tobytes()).hexdigest()
