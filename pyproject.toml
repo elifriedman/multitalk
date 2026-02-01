@@ -8,6 +8,7 @@ dependencies = [
     "aiohttp>=3.13.3",
     "dotenv>=0.9.9",
     "fastrtc[tts,vad]>=0.0.34",
+    "google-genai>=1.61.0",
     "gradio-client>=1.14.0",
     "replicate>=1.0.7",
     "speechmatics-rt>=0.5.3",

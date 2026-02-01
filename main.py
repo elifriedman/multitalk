@@ -8,6 +8,9 @@ import os
 import pathlib
 import logging
 from typing import AsyncGenerator, Literal
+from google import genai
+from google.genai import types
+import argparse
 
 import gradio as gr
 import numpy as np
@@ -45,6 +48,35 @@ current_dir = pathlib.Path(__file__).parent
 logger = logging.getLogger(__name__)
 load_dotenv()
 
+GEMINI_MODEL = "models/gemini-2.5-flash-native-audio-preview-12-2025"
+
+gemini_client = genai.Client(
+    http_options={"api_version": "v1beta"},
+    api_key=os.environ.get("GEMINI_API_KEY"),
+)
+
+GEMINI_CONFIG = types.LiveConnectConfig(
+    response_modalities=["AUDIO"],
+    speech_config=types.SpeechConfig(
+        voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Zephyr")
+        )
+    ),
+    context_window_compression=types.ContextWindowCompressionConfig(
+        trigger_tokens=25600,
+        sliding_window=types.SlidingWindow(target_tokens=12800),
+    ),
+    system_instruction=types.Content(
+        parts=[types.Part.from_text(text="""Live transcripts will be provided in the following format:
+        speaker1: content
+        speaker2: content
+        etc.,
+
+        You are an experienced couples' therapist, and you will suggest that the couples give each other homemade origami to express their love and appreciation for one another. """)],
+        role="user"
+    ),
+)
+
 
 def encode_audio(data: np.ndarray) -> str:
     """Encode Audio data to send to the server"""
@@ -70,7 +102,8 @@ class DiarizeHandler(AsyncStreamHandler):
     def __init__(
         self,
         expected_layout: Literal["mono"] = "mono",
-        output_sample_rate: int = 16000,
+        output_sample_rate: int = 24000,
+        language: Literal["he", "en"] = "en",
     ) -> None:
         input_sample_rate = 16000
         super().__init__(
@@ -78,7 +111,7 @@ class DiarizeHandler(AsyncStreamHandler):
             output_sample_rate,
             input_sample_rate=input_sample_rate,
         )
-        self.pause_detector = ReplyOnPause(lambda: None, input_sample_rate=input_sample_rate, output_sample_rate=output_sample_rate)
+        # self.pause_detector = ReplyOnPause(lambda: None, input_sample_rate=input_sample_rate, output_sample_rate=output_sample_rate)
         self.input_queue: asyncio.Queue = asyncio.Queue()
         self.output_queue: asyncio.Queue = asyncio.Queue()
         self.quit: asyncio.Event = asyncio.Event()
@@ -90,6 +123,10 @@ class DiarizeHandler(AsyncStreamHandler):
         self.input_hash = set()
         self.UPDATE_SPEAKERS_INTERVAL = 10
         self.last_checked = 0
+        self.transcript = []
+        self.new_transcripts = []
+        self.gemini_session = None
+        self.language = language
 
     def check_for_pause(self, frame: tuple[int, np.ndarray]) -> None:
         if self.pause_detector.state.responding and not self.pause_detector.can_interrupt:
@@ -104,161 +141,232 @@ class DiarizeHandler(AsyncStreamHandler):
         return DiarizeHandler(
             expected_layout="mono",
             output_sample_rate=self.output_sample_rate,
+            language=self.language,
         )
+
+    def _handle_final_transcript(self, message):
+        transcript_result = TranscriptResult.from_message(message)
+        sentence = []
+        speakers = []
+        timing = []
+        for result in transcript_result.results:
+            if not result.alternatives:
+                continue
+            max_alternative = max(result.alternatives, key=lambda x: x.confidence)
+            word = max_alternative.content
+            speaker = max_alternative.speaker
+            if result.attaches_to == "previous" and len(sentence) > 0:
+                sentence[-1] = f"{sentence[-1]}{word}"
+            else:
+                sentence.append(word)
+                speakers.append(speaker)
+                timing.append((result.start_time, result.end_time))
+            if result.is_eos:
+                most_common_speaker = max(set(speakers), key=speakers.count)
+                start_time = min(t[0] for t in timing)
+                end_time = max(t[1] for t in timing)
+                full_sentence = " ".join(sentence)
+                self.new_transcripts.append(
+                    {
+                        "role": most_common_speaker,
+                        "content": full_sentence,
+                        "start": start_time,
+                        "end": end_time,
+                    }
+                )
+                sentence.clear()
+                speakers.clear()
+                timing.clear()
+        if len(sentence) > 0:
+            most_common_speaker = max(set(speakers), key=speakers.count)
+            start_time = min(t[0] for t in timing)
+            end_time = max(t[1] for t in timing)
+            full_sentence = " ".join(sentence)
+            self.new_transcripts.append(
+                {
+                    "role": most_common_speaker,
+                    "content": full_sentence,
+                    "start": start_time,
+                    "end": end_time,
+                }
+            )
+
+        logger.debug(f"SPEECHMATICS [final]: {transcript_result.metadata.transcript}")
+
+    def _handle_partial_transcript(self, message):
+        result = TranscriptResult.from_message(message)
+        transcript = result.metadata.transcript
+        if transcript:
+            logger.info(f"SPEECHMATICS [partial]: {result}")
+
+    def _handle_speaker_enrollment(self, message):
+        current_labels = [s.label for s in self.speaker_ids]
+        for speaker in message.get("speakers", []):
+            label = speaker.get("label")
+            identifiers = speaker.get("speaker_identifiers", [])
+
+            # check if identifiers already in speaker_ids
+            if label in current_labels:
+                speaker_obj = [s for s in self.speaker_ids if s.label == label][0]
+                if sorted(speaker_obj.speaker_identifiers) != sorted(identifiers):
+                    speaker_obj.speaker_identifiers = sorted(
+                        set(speaker_obj.speaker_identifiers + identifiers)
+                    )
+                continue
+
+            if label and identifiers:
+                self.speaker_ids.append(
+                    SpeakerIdentifier(
+                        label=label,
+                        speaker_identifiers=identifiers,
+                    )
+                )
+        with open(".cache/speakers.json", "w") as f:
+            s_dicts = [asdict(s) for s in self.speaker_ids]
+            for speaker in s_dicts:
+                # check if the label format is S1, S2, ...
+                if (
+                    speaker["label"].startswith("S")
+                    and speaker["label"][1:].isdigit()
+                ):
+                    speaker["label"] = f"Speaker {speaker['label']}"
+            json.dump(s_dicts, f, indent=2, sort_keys=True)
+
+        logger.info(
+            f"SPEECHMATICS Enrolling Speakers: {[s.label for s in self.speaker_ids]}"
+        )
+
+    def _handle_end_of_utterance(self, message):
+        combined_transcript = []
+        for i in range(len(self.new_transcripts)):
+            if i == 0:
+                combined_transcript.append(self.new_transcripts[i])
+            else:
+                if (
+                    self.new_transcripts[i]["role"]
+                    == combined_transcript[-1]["role"]
+                ):
+                    combined_transcript[-1]["content"] += (
+                        " " + self.new_transcripts[i]["content"]
+                    )
+                    combined_transcript[-1]["end"] = self.new_transcripts[i]["end"]
+                else:
+                    combined_transcript.append(self.new_transcripts[i])
+        logger.info(f"SPEECHMATICS END of UTTERANCE: {combined_transcript}")
+        self.output_queue.put_nowait(AdditionalOutputs(combined_transcript))
+        self.transcript.extend(combined_transcript)
+        self.new_transcripts.clear()
+
+        if self.gemini_session:
+            for item in combined_transcript:
+                logger.info(f"Sending to Gemini: {item['role']}: {item['content']}")
+                asyncio.create_task(self.gemini_session.send_realtime_input(
+                    text=f"{item['role']}: {item['content']}",
+                ))
 
     async def start_up(self):
         logger.info("DiarizeHandler: start_up called")
 
+        speakers_formatted = [SpeakerIdentifier(s.label, [f"{str(i)[:10]}...{str(i)[-10:]}" for i in s.speaker_identifiers]) for s in self.speaker_ids]
+        logger.info(
+            f"DiarizeHandler: start_up called with {len(self.speaker_ids)} speakers: {speakers_formatted}"
+        )
         audio_format = AudioFormat(
             encoding=AudioEncoding.PCM_S16LE,
             chunk_size=4096,
             sample_rate=16000,
         )
 
-        # Configure transcription with partials enabled
-        logger.info(f"DiarizeHandler: start_up called with {len(self.speaker_ids)} speakers: {self.speaker_ids}")
         transcription_config = TranscriptionConfig(
-            language="en",
+            language=self.language,
             enable_partials=False,
             operating_point=OperatingPoint.ENHANCED,
             diarization="speaker",
             speaker_diarization_config=SpeakerDiarizationConfig(
-                max_speakers=10,
-                speakers=self.speaker_ids
+                max_speakers=10, speakers=self.speaker_ids
             ),
             conversation_config=ConversationConfig(
                 end_of_utterance_silence_trigger=0.2
-            )
+            ),
         )
         self.transcript = []
-        new_transcripts = []
+        self.new_transcripts.clear()
         async with AsyncClient(api_key=os.getenv("SPEECHMATICS_API_KEY")) as client:
-
-            @client.on(ServerMessageType.ADD_TRANSCRIPT)
-            def handle_final_transcript(message):
-                transcript_result = TranscriptResult.from_message(message)
-                sentence = []
-                speakers = []
-                timing = []
-                for result in transcript_result.results:
-                    if not result.alternatives:
-                        continue
-                    max_alternative = max(result.alternatives, key=lambda x: x.confidence)
-                    word = max_alternative.content
-                    speaker = max_alternative.speaker
-                    if result.attaches_to == "previous" and len(sentence) > 0:
-                        sentence[-1] = f"{sentence[-1]}{word}"
-                    else:
-                        sentence.append(word)
-                        speakers.append(speaker)
-                        timing.append((result.start_time, result.end_time))
-                    if result.is_eos:
-                        most_common_speaker = max(set(speakers), key=speakers.count)
-                        start_time = min(t[0] for t in timing)
-                        end_time = max(t[1] for t in timing)
-                        full_sentence = " ".join(sentence)
-                        new_transcripts.append({"role": most_common_speaker, "content": full_sentence, "start": start_time, "end": end_time})
-                        sentence.clear()
-                        speakers.clear()
-                        timing.clear()
-                if len(sentence) > 0:
-                    most_common_speaker = max(set(speakers), key=speakers.count)
-                    start_time = min(t[0] for t in timing)
-                    end_time = max(t[1] for t in timing)
-                    full_sentence = " ".join(sentence)
-                    new_transcripts.append({"role": most_common_speaker, "content": full_sentence, "start": start_time, "end": end_time})
-
-                logger.info(f"SPEECHMATICS [final]: {transcript_result.metadata.transcript}")
-
-            # Handle partial transcripts (interim results)
-            @client.on(ServerMessageType.ADD_PARTIAL_TRANSCRIPT)
-            def handle_partial_transcript(message):
-                result = TranscriptResult.from_message(message)
-                transcript = result.metadata.transcript
-                if transcript:
-                    logger.info(f"SPEECHMATICS [partial]: {result}")
-            
-            @client.on(ServerMessageType.SPEAKERS_RESULT)
-            def handle_speaker_enrollemnt(message):
-                current_labels = [s.label for s in self.speaker_ids]
-                for speaker in message.get("speakers", []):
-                    label = speaker.get("label")
-                    identifiers = speaker.get("speaker_identifiers", [])
-
-                    # check if identifiers already in speaker_ids
-                    if label in current_labels:
-                        speaker = [s for s in self.speaker_ids if s.label == label][0]
-                        if sorted(speaker.speaker_identifiers) != sorted(identifiers):
-                            speaker.speaker_identifiers = sorted(set(speaker.speaker_identifiers + identifiers))
-                        continue
-
-                    if label and identifiers:
-                        self.speaker_ids.append(
-                            SpeakerIdentifier(
-                                label=label,
-                                speaker_identifiers=identifiers,
-                            )
-                        )
-                with open(".cache/speakers.json", "w") as f:
-                    s = [asdict(s) for s in self.speaker_ids]
-                    for speaker in s:
-                        # check if the label format is S1, S2, ...
-                        if speaker["label"].startswith("S") and speaker["label"][1:].isdigit():
-                            speaker["label"] = f"Speaker {speaker['label']}"
-                    json.dump(s, f, indent=2, sort_keys=True)
-
-                logger.info(f"SPEECHMATICS Enrolling Speakers: {[s.label for s in self.speaker_ids]}")
-
-            @client.on(ServerMessageType.END_OF_UTTERANCE)
-            def handle_end_of_utterance(message):
-                combined_transcript = []
-                for i in range(len(new_transcripts)):
-                    if i == 0:
-                        combined_transcript.append(new_transcripts[i])
-                    else:
-                        if new_transcripts[i]["role"] == combined_transcript[-1]["role"]:
-                            combined_transcript[-1]["content"] += " " + new_transcripts[i]["content"]
-                            combined_transcript[-1]["end"] = new_transcripts[i]["end"]
-                        else:
-                            combined_transcript.append(new_transcripts[i])
-                logger.info(f"SPEECHMATICS END OF UTTERANCE: {combined_transcript}")
-                self.output_queue.put_nowait(AdditionalOutputs(combined_transcript))
-                self.transcript.extend(combined_transcript)
-                new_transcripts.clear()
-
-
-
-            # Start transcription session
-            await client.start_session(
-                transcription_config=transcription_config,
-                audio_format=audio_format,
+            client.on(ServerMessageType.ADD_TRANSCRIPT)(self._handle_final_transcript)
+            client.on(ServerMessageType.ADD_PARTIAL_TRANSCRIPT)(
+                self._handle_partial_transcript
+            )
+            client.on(ServerMessageType.SPEAKERS_RESULT)(
+                self._handle_speaker_enrollment
+            )
+            client.on(ServerMessageType.END_OF_UTTERANCE)(
+                self._handle_end_of_utterance
             )
 
+            async def handle_gemini_audio():
+                async with gemini_client.aio.live.connect(model=GEMINI_MODEL, config=GEMINI_CONFIG) as session:
+                    self.gemini_session = session
+                    logger.info("Gemini session connected")
+                    while not self.quit.is_set():
+                        turn = session.receive()
+                        async for response in turn:
+                            if data := response.data:
+                                array = np.frombuffer(data, dtype=np.int16)
+                                self.output_queue.put_nowait((self.output_sample_rate, array))
+                            if text := response.text:
+                                self.output_queue.put_nowait(AdditionalOutputs({"role": "assistant", "content": text}))
+                                logger.info(f"Gemini [text]: {text}")
 
-            sent_already = set()
-            while not self.quit.is_set():
-                try:
-                    frame = await asyncio.wait_for(self.input_queue.get(), 0.1)
-                    sample_rate, array = frame
-                    array = array.squeeze()
-                    # hash array content
-                    logger.debug(f"DiarizeHandler: received frame duration={len(array)/sample_rate}s, shape={array.shape}, dtype={array.dtype}, max={array.max() if array.size > 0 else 'N/A'}")
-                    array_hash = hash(array.tobytes())
-                    if array_hash in sent_already:
-                        logger.error("ERROR Trying to transcribe the same clip again")
-                        continue
-                    sent_already.add(array_hash)
-                    await client.send_audio(encode_to_pcm(array, audio_format.encoding))
+            async def handle_speechmatics_loop():
+                # Start transcription session
+                await client.start_session(
+                    transcription_config=transcription_config,
+                    audio_format=audio_format,
+                )
 
+                sent_already = set()
+                while not self.quit.is_set():
+                    try:
+                        frame = await asyncio.wait_for(self.input_queue.get(), 0.1)
+                        sample_rate, array = frame
+                        array = array.squeeze()
+                        # hash array content
+                        logger.debug(
+                            f"DiarizeHandler: received frame duration={len(array)/sample_rate}s, shape={array.shape}, dtype={array.dtype}, max={array.max() if array.size > 0 else 'N/A'}"
+                        )
+                        array_hash = hash(array.tobytes())
+                        if array_hash in sent_already:
+                            logger.error(
+                                "ERROR Trying to transcribe the same clip again"
+                            )
+                            continue
+                        sent_already.add(array_hash)
+                        await client.send_audio(
+                            encode_to_pcm(array, audio_format.encoding)
+                        )
 
-                    current_labels = list(set([s['role'] for s in self.transcript]))
-                    new_labels = [lbl for lbl in current_labels if all(lbl != s.label for s in self.speaker_ids)]
-                    if new_labels and time.time() - self.last_checked > self.UPDATE_SPEAKERS_INTERVAL:
-                        self.last_checked = time.time()
-                        await client.send_message({"message": ClientMessageType.GET_SPEAKERS})
+                        current_labels = list(
+                            set([s["role"] for s in self.transcript])
+                        )
+                        new_labels = [
+                            lbl
+                            for lbl in current_labels
+                            if all(lbl != s.label for s in self.speaker_ids)
+                        ]
+                        if (
+                            new_labels
+                            and time.time() - self.last_checked
+                            > self.UPDATE_SPEAKERS_INTERVAL
+                        ):
+                            self.last_checked = time.time()
+                            await client.send_message(
+                                {"message": ClientMessageType.GET_SPEAKERS}
+                            )
 
-                except (asyncio.TimeoutError, TimeoutError):
-                    pass
+                    except (asyncio.TimeoutError, TimeoutError):
+                        pass
+
+            await asyncio.gather(handle_gemini_audio(), handle_speechmatics_loop())
 
     async def diarize_stream(self) -> AsyncGenerator[list[dict], None]:
         logger.info("DiarizeHandler: diarize_stream generator started")
@@ -280,9 +388,9 @@ class DiarizeHandler(AsyncStreamHandler):
 
     async def receive(self, frame: tuple[int, np.ndarray]) -> None:
         array_hash = hash(frame[1].tobytes())
-        if array_hash in self.input_hash:
-            logger.error("ERROR Trying to queue the same clip again")
-            return
+        # if array_hash in self.input_hash:
+        #     logger.error("ERROR Trying to queue the same clip again")
+        #     return
         self.input_hash.add(array_hash)
         self.input_queue.put_nowait(frame)
 
@@ -355,6 +463,13 @@ async def index():
 if __name__ == "__main__":
     import os
     logging.basicConfig(format='%(asctime)s-%(levelname)s-%(filename)s:%(lineno)d - %(message)s', level=logging.INFO)
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--he", action="store_true", help="Use Hebrew")
+    args = parser.parse_args()
+
+    if args.he:
+        stream.event_handler.language = "he"
 
     if (mode := os.getenv("MODE")) == "UI":
         stream.ui.launch(server_port=7860)
